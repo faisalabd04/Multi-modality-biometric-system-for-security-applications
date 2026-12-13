@@ -1,0 +1,1522 @@
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <EEPROM.h>
+#include <string.h>
+#include <stdio.h>
+#include <Adafruit_PN532.h>
+#include <Adafruit_Fingerprint.h>
+#include <LiquidCrystal_I2C.h>
+
+// ==========================================
+// SMART BUILDING SECURITY SYSTEM
+// ARDUINO MEGA 2560
+// ADAFRUIT FINGERPRINT 2.1.4
+// ==========================================
+
+// Types before Arduino auto-prototypes
+struct AuthSession {
+  bool active;
+  uint16_t userId;
+  bool face;
+  bool finger;
+  bool card;
+  bool cooldown;
+  unsigned long started;
+  unsigned long faceTime;
+  unsigned long cooldownTime;
+};
+
+struct CardRecord {
+  uint8_t marker;
+  uint8_t length;
+  uint8_t uid[7];
+};
+
+// Function declarations
+void clearSession(AuthSession &s);
+void addFactor(AuthSession &s, const char *gate,
+               uint16_t id, char factor);
+void evaluateSession(AuthSession &s, const char *gate);
+void checkFinger(Adafruit_Fingerprint &sensor,
+                 AuthSession &s, bool &held,
+                 const char *gate);
+void checkRFID(Adafruit_PN532 &reader,
+               AuthSession &s, const char *gate);
+
+// ==========================================
+// ORIGINAL HARDWARE CONNECTIONS
+// ==========================================
+
+#define ENTRY_SS 53
+#define EXIT_SS 49
+
+Adafruit_PN532 entryRFID(52, 50, 51, ENTRY_SS);
+Adafruit_PN532 exitRFID(52, 50, 51, EXIT_SS);
+
+Adafruit_Fingerprint entryFinger(&Serial1);
+Adafruit_Fingerprint exitFinger(&Serial2);
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+#define BUZZER_PIN 4
+
+// TB6612FNG
+#define STBY 6
+#define AIN1 7
+#define AIN2 8
+#define BIN1 9
+#define BIN2 10
+#define PWMA 11
+#define PWMB 12
+
+// ==========================================
+// SETTINGS
+// ==========================================
+
+const uint8_t MAX_USERS = 20;
+
+const unsigned long AUTH_TIMEOUT = 30000UL;
+const unsigned long COOLDOWN_MS = 5000UL;
+const unsigned long FACE_FRESH_MS = 2500UL;
+const unsigned long FINGER_RETRY_MS = 5000UL;
+
+const uint8_t MOTOR_PWM = 180;
+const unsigned long MOTOR_OPEN_MS = 1000UL;
+const unsigned long MOTOR_WAIT_MS = 5000UL;
+const unsigned long MOTOR_CLOSE_MS = 1000UL;
+const unsigned long REVERSE_PAUSE_MS = 0UL;
+
+// Bench test only: no end-stop switches installed
+const bool MOTOR_TEST_MODE = true;
+
+// Enrollment settings
+const uint8_t MAX_CAPTURE_ATTEMPTS = 3;
+const unsigned long FINGER_TIMEOUT = 30000UL;
+const unsigned long REMOVE_TIMEOUT = 15000UL;
+
+// ==========================================
+// EEPROM STORAGE
+// ==========================================
+
+const int CARD_BASE = 100;
+const int CARD_RECORD_SIZE = 9;
+const uint8_t CARD_MAGIC = 0xA9;
+
+const int ACTIVE_BASE = 300;
+const uint8_t ACTIVE_MAGIC = 0xB8;
+
+const int OCC_SIGNATURE_ADDR = 500;
+const int OCC_MASK_ADDR = 504;
+
+const uint8_t OCC_SIGNATURE[4] = {
+  0x53, 0x42, 0x32, 0x01
+};
+
+uint32_t insideMask = 0;
+int peopleInside = 0;
+
+const uint8_t USER1_CARD[4] = {
+  0x96, 0xCE, 0x7F, 0x8E
+};
+
+const uint8_t USER2_CARD[4] = {
+  0xA0, 0x58, 0xF3, 0x0E
+};
+
+// ==========================================
+// GLOBAL VARIABLES
+// ==========================================
+
+AuthSession entryAuth = {};
+AuthSession exitAuth = {};
+
+bool entryFingerReady = false;
+bool exitFingerReady = false;
+bool entryRFIDReady = false;
+bool exitRFIDReady = false;
+
+bool entryHeld = false;
+bool exitHeld = false;
+bool adminMode = false;
+
+unsigned long lastRetry = 0;
+unsigned long lastLCD = 0;
+unsigned long messageUntil = 0;
+unsigned long alarmStarted = 0;
+bool alarmActive = false;
+const unsigned long ALARM_MS = 2000UL;
+
+char serialLine[80];
+uint8_t serialIndex = 0;
+
+// ==========================================
+// MOTOR STATE MACHINE
+// ==========================================
+
+enum MotorState {
+  MOTOR_IDLE,
+  MOTOR_OPENING,
+  MOTOR_WAITING,
+  MOTOR_REVERSING,
+  MOTOR_CLOSING
+};
+
+MotorState motorState = MOTOR_IDLE;
+bool activeEntryGate = true;
+unsigned long motorStateStarted = 0;
+
+// ==========================================
+// USER MANAGEMENT
+// ==========================================
+
+bool validUser(uint16_t id) {
+  return id >= 1 && id <= MAX_USERS;
+}
+
+bool isActive(uint16_t id) {
+  if (!validUser(id)) return false;
+
+  return EEPROM.read(
+    ACTIVE_BASE + id - 1
+  ) == ACTIVE_MAGIC;
+}
+
+void activateUser(uint16_t id) {
+  if (!validUser(id)) return;
+
+  EEPROM.update(
+    ACTIVE_BASE + id - 1,
+    ACTIVE_MAGIC
+  );
+}
+
+void seedOriginalUsers() {
+  activateUser(1);
+  activateUser(2);
+}
+
+// ==========================================
+// CARD DATABASE
+// ==========================================
+
+int cardAddress(uint16_t id) {
+  return CARD_BASE +
+         (id - 1) * CARD_RECORD_SIZE;
+}
+
+bool readCard(uint16_t id, CardRecord &record) {
+  if (!validUser(id)) return false;
+
+  int addr = cardAddress(id);
+
+  record.marker = EEPROM.read(addr);
+  record.length = EEPROM.read(addr + 1);
+
+  if (record.marker != CARD_MAGIC) return false;
+
+  if (record.length != 4 && record.length != 7)
+    return false;
+
+  for (int i = 0; i < 7; i++) {
+    record.uid[i] = EEPROM.read(addr + 2 + i);
+  }
+
+  return true;
+}
+
+bool saveCard(
+  uint16_t id,
+  const uint8_t *uid,
+  uint8_t len
+) {
+  if (!validUser(id)) return false;
+  if (len != 4 && len != 7) return false;
+
+  int addr = cardAddress(id);
+
+  EEPROM.update(addr, 0);
+  EEPROM.update(addr + 1, len);
+
+  for (int i = 0; i < 7; i++) {
+    EEPROM.update(
+      addr + 2 + i,
+      i < len ? uid[i] : 0
+    );
+  }
+
+  EEPROM.update(addr, CARD_MAGIC);
+  return true;
+}
+
+int findCardUser(
+  const uint8_t *uid,
+  uint8_t len
+) {
+  CardRecord record;
+
+  for (int id = 1; id <= MAX_USERS; id++) {
+    if (!readCard(id, record)) continue;
+    if (record.length != len) continue;
+
+    bool matched = true;
+
+    for (int j = 0; j < len; j++) {
+      if (record.uid[j] != uid[j]) {
+        matched = false;
+        break;
+      }
+    }
+
+    if (matched) return id;
+  }
+
+  return 0;
+}
+
+void seedOriginalCards() {
+  CardRecord record;
+
+  if (!readCard(1, record))
+    saveCard(1, USER1_CARD, 4);
+
+  if (!readCard(2, record))
+    saveCard(2, USER2_CARD, 4);
+}
+
+// ==========================================
+// OCCUPANCY - PERSISTENT
+// ==========================================
+
+bool isUserInside(uint16_t id) {
+  if (!validUser(id)) return false;
+
+  return (
+    insideMask & (1UL << (id - 1))
+  ) != 0;
+}
+
+uint32_t activeMask() {
+  uint32_t mask = 0;
+
+  for (uint16_t id = 1; id <= MAX_USERS; id++) {
+    if (isActive(id))
+      mask |= (1UL << (id - 1));
+  }
+
+  return mask;
+}
+
+void updatePeopleCount() {
+  peopleInside = 0;
+
+  for (uint16_t id = 1; id <= MAX_USERS; id++) {
+    if (isActive(id) && isUserInside(id))
+      peopleInside++;
+  }
+}
+
+void saveOccupancy() {
+  EEPROM.put(OCC_MASK_ADDR, insideMask);
+}
+
+void setUserInside(uint16_t id, bool value) {
+  if (!validUser(id) || !isActive(id)) return;
+
+  uint32_t bit = 1UL << (id - 1);
+
+  if (value) insideMask |= bit;
+  else insideMask &= ~bit;
+
+  saveOccupancy();
+  updatePeopleCount();
+}
+
+bool occupancySignatureValid() {
+  for (int i = 0; i < 4; i++) {
+    if (
+      EEPROM.read(OCC_SIGNATURE_ADDR + i)
+      != OCC_SIGNATURE[i]
+    ) return false;
+  }
+
+  return true;
+}
+
+void loadOccupancy() {
+  if (!occupancySignatureValid()) {
+    insideMask = 0;
+    saveOccupancy();
+
+    for (int i = 0; i < 4; i++) {
+      EEPROM.update(
+        OCC_SIGNATURE_ADDR + i,
+        OCC_SIGNATURE[i]
+      );
+    }
+
+    Serial.println("OCCUPANCY INITIALIZED:0");
+  } else {
+    EEPROM.get(OCC_MASK_ADDR, insideMask);
+    insideMask &= activeMask();
+    saveOccupancy();
+  }
+
+  updatePeopleCount();
+}
+
+void printOccupancy() {
+  Serial.print("PEOPLE INSIDE:");
+  Serial.println(peopleInside);
+}
+
+// ==========================================
+// MOTOR - ORIGINAL FUNCTIONS
+// ==========================================
+
+void motorOff() {
+  analogWrite(PWMA, 0);
+  analogWrite(PWMB, 0);
+
+  digitalWrite(AIN1, LOW);
+  digitalWrite(AIN2, LOW);
+  digitalWrite(BIN1, LOW);
+  digitalWrite(BIN2, LOW);
+  digitalWrite(STBY, LOW);
+}
+
+void driveMotor(bool entry, bool opening) {
+  motorOff();
+
+  if (entry) {
+    digitalWrite(BIN1, opening ? LOW : HIGH);
+    digitalWrite(BIN2, opening ? HIGH : LOW);
+    digitalWrite(STBY, HIGH);
+    analogWrite(PWMB, MOTOR_PWM);
+  } else {
+    digitalWrite(AIN1, opening ? LOW : HIGH);
+    digitalWrite(AIN2, opening ? HIGH : LOW);
+    digitalWrite(STBY, HIGH);
+    analogWrite(PWMA, MOTOR_PWM);
+  }
+}
+
+void stopGate() {
+  motorOff();
+  motorState = MOTOR_IDLE;
+}
+
+bool startGate(bool entry) {
+  if (!MOTOR_TEST_MODE) {
+    Serial.println("GATE MOTION DISABLED");
+    return false;
+  }
+
+  if (motorState != MOTOR_IDLE) {
+    Serial.println("MOTOR BUSY");
+    return false;
+  }
+
+  activeEntryGate = entry;
+  driveMotor(entry, true);
+
+  motorState = MOTOR_OPENING;
+  motorStateStarted = millis();
+
+  Serial.println(
+    entry ?
+    "ENTRY MOTOR OPENING" :
+    "EXIT MOTOR OPENING"
+  );
+
+  return true;
+}
+
+void updateMotor() {
+  if (motorState == MOTOR_IDLE) return;
+
+  unsigned long elapsed =
+    millis() - motorStateStarted;
+
+  if (
+    motorState == MOTOR_OPENING &&
+    elapsed >= MOTOR_OPEN_MS
+  ) {
+    motorOff();
+    motorState = MOTOR_WAITING;
+    motorStateStarted = millis();
+    Serial.println("GATE OPEN - WAITING");
+  }
+
+  else if (
+    motorState == MOTOR_WAITING &&
+    elapsed >= MOTOR_WAIT_MS
+  ) {
+    motorOff();
+    driveMotor(activeEntryGate, false);
+    motorState = MOTOR_CLOSING;
+    motorStateStarted = millis();
+    Serial.println("GATE CLOSING");
+  }
+
+  else if (
+    motorState == MOTOR_CLOSING &&
+    elapsed >= MOTOR_CLOSE_MS
+  ) {
+    stopGate();
+    Serial.println("GATE CLOSED");
+    Serial.println("MOTOR STOPPED");
+  }
+}
+
+// ==========================================
+// LCD
+// ==========================================
+
+void showMessage(
+  const char *top,
+  const char *bottom
+) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(top);
+  lcd.setCursor(0, 1);
+  lcd.print(bottom);
+  messageUntil = millis() + 2500UL;
+}
+
+void showCount() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("People Inside:");
+  lcd.setCursor(0, 1);
+  lcd.print("Count: ");
+  lcd.print(peopleInside);
+}
+
+void showProgress(
+  AuthSession &s,
+  const char *gate
+) {
+  int count =
+    int(s.face) +
+    int(s.finger) +
+    int(s.card);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(gate);
+  lcd.print(" ID:");
+  lcd.print(s.userId);
+
+  lcd.setCursor(0, 1);
+  lcd.print(count);
+  lcd.print("/2 F:");
+  lcd.print(s.face ? "Y" : "N");
+  lcd.print(" P:");
+  lcd.print(s.finger ? "Y" : "N");
+  lcd.print(" R:");
+  lcd.print(s.card ? "Y" : "N");
+}
+
+void updateLCD() {
+  if (millis() - lastLCD < 500UL) return;
+  lastLCD = millis();
+
+  if ((long)(messageUntil - millis()) > 0)
+    return;
+
+  if (adminMode) {
+    lcd.clear();
+    lcd.print("Admin Mode");
+    lcd.setCursor(0, 1);
+    lcd.print("Enrollment");
+    return;
+  }
+
+  if (entryAuth.active)
+    showProgress(entryAuth, "ENTRY");
+  else if (exitAuth.active)
+    showProgress(exitAuth, "EXIT");
+  else
+    showCount();
+}
+
+// ==========================================
+// AUTHENTICATION
+// ==========================================
+
+void clearSession(AuthSession &s) {
+  s.active = false;
+  s.userId = 0;
+  s.face = false;
+  s.finger = false;
+  s.card = false;
+  s.faceTime = 0;
+}
+
+void beginSession(
+  AuthSession &s,
+  const char *gate,
+  uint16_t id
+) {
+  clearSession(s);
+  s.active = true;
+  s.userId = id;
+  s.started = millis();
+
+  Serial.print("SESSION STARTED:");
+  Serial.println(gate);
+  Serial.print("SESSION USER:");
+  Serial.println(id);
+}
+
+void startAlarm() {
+  alarmStarted = millis();
+  alarmActive = true;
+  digitalWrite(BUZZER_PIN, HIGH);
+}
+
+void updateAlarm() {
+  if (alarmActive && millis() - alarmStarted >= ALARM_MS) {
+    alarmActive = false;
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+}
+
+void denySession(
+  AuthSession &s,
+  const char *gate
+) {
+  startAlarm();
+  Serial.print("ACCESS DENIED:");
+  Serial.println(gate);
+
+  showMessage("Access Denied", gate);
+  clearSession(s);
+  s.cooldown = true;
+  s.cooldownTime = millis();
+}
+
+void addFactor(
+  AuthSession &s,
+  const char *gate,
+  uint16_t id,
+  char factor
+) {
+  if (adminMode || s.cooldown) return;
+
+  if (!isActive(id)) {
+    Serial.println("USER NOT ACTIVE");
+    return;
+  }
+
+  if (!s.active)
+    beginSession(s, gate, id);
+
+  if (s.userId != id) {
+    Serial.print("IDENTITY MISMATCH:");
+    Serial.println(gate);
+    denySession(s, gate);
+    return;
+  }
+
+  if (factor == 'F') {
+    if (!s.face) {
+      Serial.print("FACE VERIFIED:");
+      Serial.print(gate);
+      Serial.print(":");
+      Serial.println(id);
+    }
+    s.face = true;
+    s.faceTime = millis();
+  }
+
+  else if (factor == 'P') {
+    if (!s.finger) {
+      Serial.print("FINGERPRINT VERIFIED:");
+      Serial.print(gate);
+      Serial.print(":");
+      Serial.println(id);
+    }
+    s.finger = true;
+  }
+
+  else if (factor == 'R') {
+    if (!s.card) {
+      Serial.print("RFID VERIFIED:");
+      Serial.print(gate);
+      Serial.print(":");
+      Serial.println(id);
+    }
+    s.card = true;
+  }
+}
+
+void finishSession(
+  AuthSession &s,
+  const char *gate,
+  bool granted
+) {
+  uint16_t id = s.userId;
+  bool entry = strcmp(gate, "ENTRY") == 0;
+
+  if (granted) {
+    if (entry && isUserInside(id)) {
+      Serial.println("ALREADY INSIDE");
+      granted = false;
+    }
+    if (!entry && !isUserInside(id)) {
+      Serial.println("USER NOT INSIDE");
+      granted = false;
+    }
+  }
+
+  if (granted && !startGate(entry)) granted = false;
+
+  if (granted) {
+    Serial.print("ACCESS GRANTED:");
+    Serial.print(gate);
+    Serial.print(":");
+    Serial.println(id);
+
+    showMessage("Access Granted", gate);
+    setUserInside(id, entry);
+    printOccupancy();
+  } else {
+    startAlarm();
+    Serial.print("ACCESS DENIED:");
+    Serial.println(gate);
+    showMessage("Access Denied", gate);
+  }
+
+  clearSession(s);
+  s.cooldown = true;
+  s.cooldownTime = millis();
+}
+
+void evaluateSession(
+  AuthSession &s,
+  const char *gate
+) {
+  if (!s.active || s.cooldown || adminMode)
+    return;
+
+  if (s.face &&
+      millis() - s.faceTime > FACE_FRESH_MS)
+    s.face = false;
+
+  int count =
+    int(s.face) +
+    int(s.finger) +
+    int(s.card);
+
+  if (count >= 2)
+    finishSession(s, gate, true);
+  else if (millis() - s.started >= AUTH_TIMEOUT)
+    finishSession(s, gate, false);
+}
+
+void updateCooldown(AuthSession &s) {
+  if (s.cooldown &&
+      millis() - s.cooldownTime >= COOLDOWN_MS)
+    s.cooldown = false;
+}
+
+// ==========================================
+// NORMAL FINGERPRINT
+// ==========================================
+
+void checkFinger(
+  Adafruit_Fingerprint &sensor,
+  AuthSession &s,
+  bool &held,
+  const char *gate
+) {
+  uint8_t p = sensor.getImage();
+
+  if (p == FINGERPRINT_NOFINGER) {
+    held = false;
+    return;
+  }
+
+  if (p != FINGERPRINT_OK || held) return;
+
+  held = true;
+
+  if (sensor.image2Tz(1) != FINGERPRINT_OK)
+    return;
+
+  p = sensor.fingerFastSearch();
+
+  if (p == FINGERPRINT_OK)
+    addFactor(s, gate, sensor.fingerID, 'P');
+  else if (p == FINGERPRINT_NOTFOUND) {
+    Serial.print("UNKNOWN FINGERPRINT:");
+    Serial.println(gate);
+  }
+}
+
+// ==========================================
+// NORMAL RFID
+// ==========================================
+
+void checkRFID(
+  Adafruit_PN532 &reader,
+  AuthSession &s,
+  const char *gate
+) {
+  uint8_t uid[7] = {};
+  uint8_t len = 0;
+
+  bool detected = reader.readPassiveTargetID(
+    PN532_MIFARE_ISO14443A,
+    uid, &len, 80
+  );
+
+  if (!detected || s.cooldown) return;
+
+  int id = findCardUser(uid, len);
+
+  if (id > 0)
+    addFactor(s, gate, id, 'R');
+  else {
+    Serial.print("UNKNOWN RFID:");
+    Serial.println(gate);
+  }
+}
+
+// ==========================================
+// FINGERPRINT ENROLLMENT
+// ==========================================
+
+bool waitForFinger(
+  Adafruit_Fingerprint &sensor,
+  unsigned long timeoutMs
+) {
+  unsigned long start = millis();
+
+  while (millis() - start < timeoutMs) {
+    uint8_t p = sensor.getImage();
+
+    if (p == FINGERPRINT_OK)
+      return true;
+
+    delay(100);
+  }
+
+  Serial.println("ENROLL:FINGER_TIMEOUT");
+  return false;
+}
+
+bool waitForRemoval(
+  Adafruit_Fingerprint &sensor
+) {
+  unsigned long start = millis();
+
+  while (millis() - start < REMOVE_TIMEOUT) {
+    if (sensor.getImage() == FINGERPRINT_NOFINGER) {
+      delay(500);
+      return true;
+    }
+    delay(100);
+  }
+
+  Serial.println("ENROLL:REMOVE_TIMEOUT");
+  return false;
+}
+
+// ==========================================
+// SAFE SLOT CHECK - LIBRARY 2.1.4
+// ==========================================
+
+// Read fingerprint sensor template occupancy bitmap using the documented
+// 0x1F ReadIndexTable command. This is not getTemplateIndex() (which is
+// unavailable in Adafruit_Fingerprint 2.1.4).
+// Return 1=occupied, 0=empty, -1=unknown. Never write if unknown.
+int fingerprintSlotState(Adafruit_Fingerprint &sensor, uint16_t id) {
+  if (!validUser(id)) return -1;
+  if (sensor.getParameters() != FINGERPRINT_OK) return -1;
+  if (id >= sensor.capacity) return -1;
+  uint8_t data[2] = {0x1F, (uint8_t)(id / 256)};
+  Adafruit_Fingerprint_Packet request(FINGERPRINT_COMMANDPACKET, 2, data);
+  sensor.writeStructuredPacket(request);
+  uint8_t replyBuffer[64] = {0};
+  Adafruit_Fingerprint_Packet reply(FINGERPRINT_ACKPACKET, 0, replyBuffer);
+  if (sensor.getStructuredPacket(&reply, 1500) != FINGERPRINT_OK) return -1;
+  if (reply.type != FINGERPRINT_ACKPACKET || reply.data[0] != FINGERPRINT_OK) return -1;
+  uint8_t offset = (uint8_t)(id % 256);
+  return (reply.data[1 + offset / 8] & (1U << (offset % 8))) ? 1 : 0;
+}
+
+void reportSlot(Adafruit_Fingerprint &sensor, uint16_t id, const char *gate) {
+  int state = fingerprintSlotState(sensor, id);
+  Serial.print("SLOT:");
+  Serial.print(gate);
+  Serial.print(":");
+  if (state == 1) Serial.println("OCCUPIED");
+  else if (state == 0) Serial.println("EMPTY");
+  else Serial.println("UNKNOWN");
+}
+
+bool checkFingerprintSlot(Adafruit_Fingerprint &sensor, uint16_t id) {
+  if (!validUser(id) || isActive(id)) {
+    Serial.println("ENROLL:INVALID_USER");
+    return false;
+  }
+  int state = fingerprintSlotState(sensor, id);
+  if (state == 1) Serial.println("ENROLL:ID_OCCUPIED");
+  if (state == -1) Serial.println("ENROLL:SLOT_UNVERIFIED");
+  if (state == 0) Serial.println("ENROLL:SLOT_EMPTY");
+  return state == 0;
+}
+
+// ==========================================
+// CAPTURE WITH THREE RETRIES
+// ==========================================
+
+bool captureFingerTemplate(
+  Adafruit_Fingerprint &sensor,
+  uint8_t slot
+) {
+  for (
+    uint8_t attempt = 1;
+    attempt <= MAX_CAPTURE_ATTEMPTS;
+    attempt++
+  ) {
+    Serial.print("ENROLL:CAPTURE_ATTEMPT:");
+    Serial.println(attempt);
+
+    Serial.println("ENROLL:PLACE_FINGER");
+
+    if (!waitForFinger(sensor, FINGER_TIMEOUT))
+      return false;
+
+    uint8_t p = sensor.image2Tz(slot);
+
+    if (p == FINGERPRINT_OK) {
+      Serial.println("ENROLL:IMAGE_CONVERTED");
+      return true;
+    }
+
+    Serial.print("ENROLL:CONVERT_ERROR:");
+    Serial.println(p);
+
+    if (
+      p != FINGERPRINT_FEATUREFAIL &&
+      p != FINGERPRINT_IMAGEMESS &&
+      p != FINGERPRINT_INVALIDIMAGE
+    ) {
+      return false;
+    }
+
+    Serial.println("ENROLL:REMOVE_FINGER");
+
+    if (!waitForRemoval(sensor))
+      return false;
+  }
+
+  Serial.println("ENROLL:MAX_ATTEMPTS");
+  return false;
+}
+
+bool enrollFingerprint(
+  Adafruit_Fingerprint &sensor,
+  uint16_t id
+) {
+  if (!checkFingerprintSlot(sensor, id))
+    return false;
+
+  Serial.println("ENROLL:FIRST_IMAGE");
+
+  if (!captureFingerTemplate(sensor, 1))
+    return false;
+
+  Serial.println("ENROLL:REMOVE_FINGER");
+
+  if (!waitForRemoval(sensor))
+    return false;
+
+  Serial.println("ENROLL:SECOND_IMAGE");
+
+  if (!captureFingerTemplate(sensor, 2))
+    return false;
+
+  uint8_t p = sensor.createModel();
+
+  if (p != FINGERPRINT_OK) {
+    Serial.print("ENROLL:MODEL_ERROR:");
+    Serial.println(p);
+    return false;
+  }
+
+  if (!checkFingerprintSlot(sensor, id))
+    return false;
+
+  p = sensor.storeModel(id);
+
+  if (p != FINGERPRINT_OK) {
+    Serial.print("ENROLL:SAVE_ERROR:");
+    Serial.println(p);
+    return false;
+  }
+
+  Serial.println("ENROLL:FINGERPRINT_STORED");
+  return true;
+}
+
+// ==========================================
+// RFID ENROLLMENT
+// ==========================================
+
+bool enrollCard(uint16_t id) {
+  if (!validUser(id) || isActive(id))
+    return false;
+
+  CardRecord existing;
+
+  if (readCard(id, existing)) {
+    Serial.println("ENROLL:CARD_SLOT_OCCUPIED");
+    return false;
+  }
+
+  Serial.println("ENROLL:PLACE_CARD");
+
+  uint8_t uid[7] = {};
+  uint8_t len = 0;
+  unsigned long start = millis();
+
+  while (millis() - start < 30000UL) {
+    bool detected = entryRFID.readPassiveTargetID(
+      PN532_MIFARE_ISO14443A,
+      uid, &len, 80
+    );
+
+    if (!detected) {
+      delay(50);
+      continue;
+    }
+
+    if (findCardUser(uid, len) != 0) {
+      Serial.println("ENROLL:DUPLICATE_CARD");
+      return false;
+    }
+
+    return saveCard(id, uid, len);
+  }
+
+  Serial.println("ENROLL:CARD_TIMEOUT");
+  return false;
+}
+
+// Verify an existing fingerprint by matching a live finger.
+// No stored template is changed.
+void verifyExistingFinger(Adafruit_Fingerprint &sensor,
+                          uint16_t id, const char *gate) {
+  if (!validUser(id) || isActive(id)) {
+    Serial.print("VERIFY:"); Serial.print(gate);
+    Serial.println(":FAILED");
+    return;
+  }
+  Serial.print("VERIFY:"); Serial.print(gate);
+  Serial.println(":PLACE_FINGER");
+  unsigned long start = millis();
+  uint8_t attempts = 0;
+  while (millis() - start < 30000UL) {
+    uint8_t p = sensor.getImage();
+    if (p == FINGERPRINT_NOFINGER) { delay(80); continue; }
+    if (p != FINGERPRINT_OK) { delay(100); continue; }
+    p = sensor.image2Tz(1);
+    if (p != FINGERPRINT_OK) {
+      attempts++;
+      if (attempts >= 3) break;
+      Serial.print("VERIFY:"); Serial.print(gate);
+      Serial.println(":RETRY_FINGER");
+      waitForRemoval(sensor);
+      continue;
+    }
+    p = sensor.fingerFastSearch();
+    if (p == FINGERPRINT_OK && sensor.fingerID == id) {
+      Serial.print("VERIFY:"); Serial.print(gate);
+      Serial.println(":OK");
+    } else {
+      Serial.print("VERIFY:"); Serial.print(gate);
+      Serial.println(":MISMATCH");
+    }
+    return;
+  }
+  Serial.print("VERIFY:"); Serial.print(gate);
+  Serial.println(":FAILED");
+}
+
+// Check a stored RFID against the card physically presented.
+void verifyExistingCard(uint16_t id) {
+  CardRecord record;
+  if (!validUser(id) || !readCard(id, record)) {
+    Serial.println("VERIFY:CARD:NOT_REGISTERED");
+    return;
+  }
+  Serial.println("VERIFY:CARD:PLACE_CARD");
+  unsigned long start = millis();
+  while (millis() - start < 30000UL) {
+    uint8_t uid[7] = {0};
+    uint8_t len = 0;
+    if (!entryRFID.readPassiveTargetID(
+        PN532_MIFARE_ISO14443A, uid, &len, 80)) continue;
+    if (len == record.length && memcmp(uid, record.uid, len) == 0)
+      Serial.println("VERIFY:CARD:OK");
+    else
+      Serial.println("VERIFY:CARD:MISMATCH");
+    return;
+  }
+  Serial.println("VERIFY:CARD:FAILED");
+}
+
+
+// Send a documented sensor command and require a successful ACK.
+// 0x0E / 0x06 / 0x00 selects 32-byte data packets.
+// 0x09 / 0x01 starts receiving a template into CharBuffer1.
+bool fingerprintCommandAck(Adafruit_Fingerprint &sensor,
+                           const uint8_t *command, uint8_t size) {
+  uint8_t data[64] = {0};
+  for (uint8_t i = 0; i < size; i++) data[i] = command[i];
+  Adafruit_Fingerprint_Packet request(FINGERPRINT_COMMANDPACKET, size, data);
+  sensor.writeStructuredPacket(request);
+  uint8_t response[64] = {0};
+  Adafruit_Fingerprint_Packet ack(FINGERPRINT_ACKPACKET, 0, response);
+  if (sensor.getStructuredPacket(&ack, 1500) != FINGERPRINT_OK) return false;
+  return ack.type == FINGERPRINT_ACKPACKET &&
+         ack.length >= 3 && ack.data[0] == FINGERPRINT_OK;
+}
+
+// Copy a template from ENTRY to EXIT using sensor packet transport.
+// No host PC receives biometric template bytes.
+// Abort if either slot status is uncertain or destination is occupied.
+bool copyEntryTemplateToExit(uint16_t id) {
+  if (!validUser(id) || isActive(id) || !entryFingerReady || !exitFingerReady) {
+    Serial.println("COPY:INVALID_USER"); return false;
+  }
+  if (fingerprintSlotState(entryFinger, id) != 1) {
+    Serial.println("COPY:ENTRY_NOT_READY"); return false;
+  }
+  int destination = fingerprintSlotState(exitFinger, id);
+  if (destination != 0) {
+    Serial.println(destination == 1 ? "COPY:EXIT_OCCUPIED" : "COPY:EXIT_UNVERIFIED");
+    return false;
+  }
+  uint8_t result = entryFinger.loadModel(id);
+  if (result != FINGERPRINT_OK) {
+    Serial.print("COPY:SOURCE_LOAD_ERROR:"); Serial.println(result); return false;
+  }
+  // Limit data packets to 32 bytes before forwarding through
+  // Adafruit_Fingerprint_Packet's fixed-size receive buffer.
+  const uint8_t packetSizeCommand[3] = {0x0E, 0x06, 0x00};
+  if (!fingerprintCommandAck(entryFinger, packetSizeCommand, 3) ||
+      !fingerprintCommandAck(exitFinger, packetSizeCommand, 3)) {
+    Serial.println("COPY:PACKET_SIZE_UNSUPPORTED"); return false;
+  }
+  const uint8_t downloadCommand[2] = {0x09, 0x01};
+  if (!fingerprintCommandAck(exitFinger, downloadCommand, 2)) {
+    Serial.println("COPY:DEST_DOWNLOAD_ERROR"); return false;
+  }
+  // Upload command starts streaming template packets from ENTRY.
+  result = entryFinger.getModel();
+  if (result != FINGERPRINT_OK) {
+    Serial.print("COPY:SOURCE_UPLOAD_ERROR:"); Serial.println(result); return false;
+  }
+  bool finished = false;
+  unsigned long started = millis();
+  uint8_t packetData[64] = {0};
+  while (millis() - started < 10000UL) {
+    Adafruit_Fingerprint_Packet packet(FINGERPRINT_DATAPACKET, 0, packetData);
+    uint8_t status = entryFinger.getStructuredPacket(&packet, 1500);
+    if (status != FINGERPRINT_OK) {
+      Serial.println("COPY:PACKET_READ_ERROR"); return false;
+    }
+    if (packet.type != FINGERPRINT_DATAPACKET &&
+        packet.type != FINGERPRINT_ENDDATAPACKET) {
+      Serial.println("COPY:INVALID_PACKET_TYPE"); return false;
+    }
+    // Packet data is bounded by the 32-byte sensor setting above.
+    if (packet.length < 2 || packet.length > 34) {
+      Serial.println("COPY:UNSUPPORTED_PACKET_SIZE"); return false;
+    }
+    exitFinger.writeStructuredPacket(packet);
+    if (packet.type == FINGERPRINT_ENDDATAPACKET) {
+      finished = true; break;
+    }
+  }
+  if (!finished) { Serial.println("COPY:STREAM_TIMEOUT"); return false; }
+  result = exitFinger.storeModel(id);
+  if (result != FINGERPRINT_OK) {
+    Serial.print("COPY:DEST_STORE_ERROR:"); Serial.println(result); return false;
+  }
+  if (fingerprintSlotState(exitFinger, id) != 1) {
+    Serial.println("COPY:DEST_VERIFY_ERROR"); return false;
+  }
+  Serial.println("COPY:EXIT:OK");
+  return true;
+}
+
+// ==========================================
+// SERIAL COMMAND PROCESSING
+// ==========================================
+
+void processCommand(const char *cmd) {
+  if (strcmp(cmd, "ADMIN_BEGIN") == 0) {
+    if (motorState != MOTOR_IDLE) {
+      Serial.println("ADMIN:MOTOR_BUSY");
+      return;
+    }
+
+    alarmActive = false;
+    digitalWrite(BUZZER_PIN, LOW);
+    adminMode = true;
+    clearSession(entryAuth);
+    clearSession(exitAuth);
+    motorOff();
+
+    Serial.println("ADMIN:READY");
+    return;
+  }
+
+  if (strcmp(cmd, "ADMIN_END") == 0) {
+    adminMode = false;
+    clearSession(entryAuth);
+    clearSession(exitAuth);
+
+    Serial.println("ADMIN:ENDED");
+    return;
+  }
+
+  if (strcmp(cmd, "MOTOR_STOP") == 0) {
+    stopGate();
+    Serial.println("MOTOR STOPPED BY COMMAND");
+    return;
+  }
+
+  if (adminMode) {
+    unsigned int id = 0;
+
+    if (strncmp(cmd, "COPY_FINGER:ENTRY_TO_EXIT:", 26) == 0 &&
+        sscanf(cmd, "COPY_FINGER:ENTRY_TO_EXIT:%u", &id) == 1) {
+      bool ok = copyEntryTemplateToExit(id);
+      if (!ok) Serial.println("COPY:EXIT:FAILED");
+      return;
+    }
+
+    if (strncmp(cmd, "VERIFY_FINGER:ENTRY:", 20) == 0 &&
+        sscanf(cmd, "VERIFY_FINGER:ENTRY:%u", &id) == 1) {
+      if (entryFingerReady) verifyExistingFinger(entryFinger, id, "ENTRY");
+      else Serial.println("VERIFY:ENTRY:FAILED");
+      return;
+    }
+    if (strncmp(cmd, "VERIFY_FINGER:EXIT:", 19) == 0 &&
+        sscanf(cmd, "VERIFY_FINGER:EXIT:%u", &id) == 1) {
+      if (exitFingerReady) verifyExistingFinger(exitFinger, id, "EXIT");
+      else Serial.println("VERIFY:EXIT:FAILED");
+      return;
+    }
+    if (strncmp(cmd, "VERIFY_CARD:", 12) == 0 &&
+        sscanf(cmd, "VERIFY_CARD:%u", &id) == 1) {
+      if (entryRFIDReady) verifyExistingCard(id);
+      else Serial.println("VERIFY:CARD:FAILED");
+      return;
+    }
+
+    if (strncmp(cmd, "CHECK_FINGER:ENTRY:", 19) == 0 &&
+        sscanf(cmd, "CHECK_FINGER:ENTRY:%u", &id) == 1) {
+      if (entryFingerReady) reportSlot(entryFinger, id, "ENTRY");
+      else Serial.println("SLOT:ENTRY:UNKNOWN");
+      return;
+    }
+    if (strncmp(cmd, "CHECK_FINGER:EXIT:", 18) == 0 &&
+        sscanf(cmd, "CHECK_FINGER:EXIT:%u", &id) == 1) {
+      if (exitFingerReady) reportSlot(exitFinger, id, "EXIT");
+      else Serial.println("SLOT:EXIT:UNKNOWN");
+      return;
+    }
+    if (strncmp(cmd, "CHECK_CARD:", 11) == 0 &&
+        sscanf(cmd, "CHECK_CARD:%u", &id) == 1) {
+      CardRecord rec;
+      Serial.println(readCard(id, rec) ? "SLOT:CARD:OCCUPIED" : "SLOT:CARD:EMPTY");
+      return;
+    }
+
+    if (
+      strncmp(cmd, "ENROLL_FINGER:ENTRY:", 20) == 0 &&
+      sscanf(cmd, "ENROLL_FINGER:ENTRY:%u", &id) == 1
+    ) {
+      bool success = entryFingerReady &&
+        enrollFingerprint(entryFinger, id);
+
+      Serial.println(success ?
+        "ENROLL:ENTRY:OK" :
+        "ENROLL:ENTRY:FAILED");
+      return;
+    }
+
+    if (
+      strncmp(cmd, "ENROLL_FINGER:EXIT:", 19) == 0 &&
+      sscanf(cmd, "ENROLL_FINGER:EXIT:%u", &id) == 1
+    ) {
+      bool success = exitFingerReady &&
+        enrollFingerprint(exitFinger, id);
+
+      Serial.println(success ?
+        "ENROLL:EXIT:OK" :
+        "ENROLL:EXIT:FAILED");
+      return;
+    }
+
+    if (
+      strncmp(cmd, "ENROLL_CARD:", 12) == 0 &&
+      sscanf(cmd, "ENROLL_CARD:%u", &id) == 1
+    ) {
+      bool success = entryRFIDReady &&
+        enrollCard(id);
+
+      Serial.println(success ?
+        "ENROLL:CARD:OK" :
+        "ENROLL:CARD:FAILED");
+      return;
+    }
+
+    if (
+      strncmp(cmd, "ACTIVATE_USER:", 14) == 0 &&
+      sscanf(cmd, "ACTIVATE_USER:%u", &id) == 1
+    ) {
+      CardRecord record;
+
+      if (
+        validUser(id) &&
+        readCard(id, record) &&
+        !isActive(id)
+      ) {
+        activateUser(id);
+        Serial.println("ADMIN:USER_ACTIVATED");
+      } else {
+        Serial.println("ADMIN:ACTIVATION_FAILED");
+      }
+      return;
+    }
+
+    Serial.println("ADMIN:UNKNOWN_COMMAND");
+    return;
+  }
+
+  char gate[12] = {};
+  unsigned int id = 0;
+
+  if (
+    sscanf(
+      cmd,
+      "FACE:%11[^:]:%u",
+      gate,
+      &id
+    ) == 2
+  ) {
+    if (strcmp(gate, "ENTRY") == 0)
+      addFactor(entryAuth, "ENTRY", id, 'F');
+    else if (strcmp(gate, "EXIT") == 0)
+      addFactor(exitAuth, "EXIT", id, 'F');
+
+    return;
+  }
+
+  if (strcmp(cmd, "FACE_LOST:ENTRY") == 0)
+    entryAuth.face = false;
+  else if (strcmp(cmd, "FACE_LOST:EXIT") == 0)
+    exitAuth.face = false;
+  else if (strcmp(cmd, "INTRUDER_ALERT") == 0) {
+    startAlarm();
+    Serial.println("INTERNAL ALERT");
+  }
+}
+
+void readCommands() {
+  while (Serial.available()) {
+    char c = Serial.read();
+
+    if (c == '\n') {
+      serialLine[serialIndex] = '\0';
+      processCommand(serialLine);
+      serialIndex = 0;
+    } else if (c != '\r') {
+      if (serialIndex < sizeof(serialLine) - 1)
+        serialLine[serialIndex++] = c;
+      else
+        serialIndex = 0;
+    }
+  }
+}
+
+// ==========================================
+// SENSOR RECONNECTION
+// ==========================================
+
+void retryFingers() {
+  if (millis() - lastRetry < FINGER_RETRY_MS)
+    return;
+
+  lastRetry = millis();
+
+  if (!entryFingerReady) {
+    entryFingerReady =
+      entryFinger.verifyPassword();
+
+    if (entryFingerReady)
+      Serial.println("ENTRY FINGER RECONNECTED");
+  }
+
+  if (!exitFingerReady) {
+    exitFingerReady =
+      exitFinger.verifyPassword();
+
+    if (exitFingerReady)
+      Serial.println("EXIT FINGER RECONNECTED");
+  }
+}
+
+// ==========================================
+// SETUP
+// ==========================================
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(STBY, OUTPUT);
+  pinMode(AIN1, OUTPUT);
+  pinMode(AIN2, OUTPUT);
+  pinMode(BIN1, OUTPUT);
+  pinMode(BIN2, OUTPUT);
+  pinMode(PWMA, OUTPUT);
+  pinMode(PWMB, OUTPUT);
+
+  motorOff();
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  pinMode(ENTRY_SS, OUTPUT);
+  pinMode(EXIT_SS, OUTPUT);
+  digitalWrite(ENTRY_SS, HIGH);
+  digitalWrite(EXIT_SS, HIGH);
+
+  lcd.init();
+  lcd.backlight();
+  showMessage("Smart Building", "Starting...");
+
+  entryFinger.begin(57600);
+  exitFinger.begin(57600);
+
+  entryFingerReady =
+    entryFinger.verifyPassword();
+
+  exitFingerReady =
+    exitFinger.verifyPassword();
+
+  Serial.println(entryFingerReady ?
+    "ENTRY FINGER READY" : "ENTRY FINGER ERROR");
+
+  Serial.println(exitFingerReady ?
+    "EXIT FINGER READY" : "EXIT FINGER ERROR");
+
+  entryRFID.begin();
+  exitRFID.begin();
+
+  entryRFIDReady =
+    entryRFID.getFirmwareVersion() != 0;
+
+  exitRFIDReady =
+    exitRFID.getFirmwareVersion() != 0;
+
+  if (entryRFIDReady) {
+    entryRFID.SAMConfig();
+    entryRFID.setPassiveActivationRetries(0x01);
+  }
+
+  if (exitRFIDReady) {
+    exitRFID.SAMConfig();
+    exitRFID.setPassiveActivationRetries(0x01);
+  }
+
+  Serial.println(entryRFIDReady ?
+    "ENTRY RFID READY" : "ENTRY RFID ERROR");
+
+  Serial.println(exitRFIDReady ?
+    "EXIT RFID READY" : "EXIT RFID ERROR");
+
+  seedOriginalCards();
+  seedOriginalUsers();
+  loadOccupancy();
+
+  clearSession(entryAuth);
+  clearSession(exitAuth);
+
+  showCount();
+
+  Serial.println();
+  Serial.println("==========================");
+  Serial.println("SMART BUILDING MULTI USER");
+  Serial.println("==========================");
+  Serial.println("USER 1: user_001");
+  Serial.println("USER 2: Hussain");
+  Serial.println("ADMIN REGISTRATION READY");
+  Serial.println("SYSTEM READY");
+
+  printOccupancy();
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+
+void loop() {
+  updateAlarm();
+  readCommands();
+  updateAlarm();
+  updateMotor();
+  if (motorState != MOTOR_IDLE) return;
+  retryFingers();
+
+  if (adminMode) {
+    motorOff();
+    updateLCD();
+    return;
+  }
+
+  updateCooldown(entryAuth);
+  updateCooldown(exitAuth);
+
+  if (entryFingerReady)
+    checkFinger(
+      entryFinger, entryAuth,
+      entryHeld, "ENTRY"
+    );
+
+  if (exitFingerReady)
+    checkFinger(
+      exitFinger, exitAuth,
+      exitHeld, "EXIT"
+    );
+
+  if (entryRFIDReady)
+    checkRFID(
+      entryRFID, entryAuth, "ENTRY"
+    );
+
+  if (exitRFIDReady)
+    checkRFID(
+      exitRFID, exitAuth, "EXIT"
+    );
+
+  evaluateSession(entryAuth, "ENTRY");
+  if (motorState == MOTOR_IDLE) evaluateSession(exitAuth, "EXIT");
+
+  updateAlarm();
+
+  updateMotor();
+  updateLCD();
+}
